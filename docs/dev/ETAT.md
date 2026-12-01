@@ -38,6 +38,39 @@ reprendre.
 
 ## Journal
 
+### 2026-12-01 : audit de sécurité, mails et Quick Share (branche `securite-mail-quickshare`)
+
+- Audit des surfaces exposées (mise à jour signée, Quick Share, Akira,
+  OAuth, mails, import des réglages, `open_url`, TLS, presse-papiers).
+  Sains : signature des mises à jour, UKEY2 et trames plafonnées, jeton
+  d'Akira, PKCE, DPAPI, TLS (sauf API locale Riot), exclusions du
+  presse-papiers. Restes dans `BACKLOG.md` (section Rust, « Sécurité »).
+- **Mails** : le `Text` en RichText chargeait les images du message
+  (vérifié : requête HTTP réelle ; `file://serveur` → SMB, empreinte NTLM
+  probable). `mail.rs` `safe_html` réécrit chaque balise et retire `img`,
+  `link`, `meta`, `script`, `src`, `background`, `on*`, styles avec `url`,
+  `@import`, `\` ou entités (sauf guillemets). Tests `mail::tests`.
+- **`Txt.qml` en `PlainText` par défaut** (trouvé par la relecture) : en
+  AutoText, un objet de mail, une notification, un titre de morceau ou
+  d'agenda contenant `<img src=…>` chargeait aussi l'image. Tous les textes
+  avec balisage avaient déjà `textFormat: Text.StyledText` (vérifié par
+  recherche). Un nouveau texte balisé doit le demander.
+- **Quick Share** : `inbound.rs` `mark_of_the_web` écrit
+  `Zone.Identifier` (ZoneId=3) sur chaque fichier reçu : SmartScreen et
+  Mode protégé d'Office.
+- Vérifié : `cargo test` (39 ok), clippy (69 avertissements, autant
+  qu'avant), qmllint, build complet, lancement de `qt\build\ilot.exe`
+  (accueil normal, aucune erreur QML), appli installée relancée. Relu par
+  un agent généraliste dans le rôle de `relecteur` (non installé) : fuzz de
+  2 M d'entrées sans panique ; ses trois remarques appliquées.
+- Non vérifié : affichage d'un vrai mail HTML dans l'îlot, réception d'un
+  vrai fichier par Quick Share.
+- Build : le cache CMake pointe vers `miniconda3\Scripts\ninja.exe`, qui
+  n'existe plus. Contourné par un `.cmd` temporaire (vcvars 14.44 +
+  `-DCMAKE_MAKE_PROGRAM` = Ninja de Visual Studio).
+- Akira mis en pause par l'utilisateur ; la branche `akira-addon` n'est
+  plus suivie.
+
 ### 2026-11-18 : raccourci « Masquer / afficher l'îlot » (Ctrl+Alt+H)
 
 - Nouvelle action `hide` dans Réglages › Raccourcis, défaut `Ctrl+Alt+KeyH`

@@ -245,6 +245,20 @@ Légende : 🔴 bug réel · 🟠 risque ou perte de performance · 🟢 propret
 
 ## Rust (`src/`), à voir selon l'usage
 
+- 🟠 **Sécurité, import des réglages** (audit du 2026-12-01) :
+  `settings_import` (`prefs.rs`) reprend les raccourcis tels quels. Une
+  action `app:shell:\\serveur\partage\x.exe` lance ce programme
+  (`apps.rs` `app_launch`, `SHParseDisplayName` + `ShellExecuteEx`) à
+  l'appui du raccourci. Refuser à l'import les `app:shell:` et les ids
+  contenant `\\` ou un chemin.
+- 🟢 **Sécurité, Quick Share** : un thread par connexion entrante, sans
+  plafond, avant toute acceptation (`quickshare/mod.rs`, `init`) ; jusqu'à
+  5 Mo par trame. Reprendre le `MAX_PENDING` d'`akira.rs`.
+- 🟢 **Build** : `qt/build/CMakeCache.txt` garde
+  `CMAKE_MAKE_PROGRAM=C:/Users/tidic/miniconda3/Scripts/ninja.exe`, qui
+  n'existe plus : `qt\build.cmd` échoue. Supprimer le cache (ou réinstaller
+  Ninja par winget).
+
 - 🟢 **Outils Windows dans Apps** (`src/apps.rs`, `TOOLS`) :
   - les éléments du Panneau de configuration qui renvoient aux Paramètres
     restent listés (masquables) ;
