@@ -459,7 +459,7 @@ pub fn mail_read(app: AppHandle, account: String, uid: u32) -> Result<Body, Stri
     let raw = list.iter().find_map(|f| f.body()).ok_or("message introuvable")?.to_vec();
     let _ = s.logout();
     let m = mailparse::parse_mail(&raw).map_err(|e| e.to_string())?;
-    let html = find_part(&m, "text/html").and_then(|p| p.get_body().ok());
+    let html = find_part(&m, "text/html").and_then(|p| p.get_body().ok()).map(|h| safe_html(&h));
     let text = find_part(&m, "text/plain").and_then(|p| p.get_body().ok()).unwrap_or_default();
 
     let st = app.state::<MailState>();
@@ -474,4 +474,237 @@ pub fn mail_read(app: AppHandle, account: String, uid: u32) -> Result<Body, Stri
     }
     let _ = app.emit("mail", inbox.clone());
     Ok(Body { html, text })
+}
+
+// ------------------------------------------------------------ HTML du message
+
+/// Balises retirees : elles chargent quelque chose (image, feuille de style,
+/// script) ou n'ont rien a faire dans un message.
+const DROP_TAGS: &[&str] = &[
+    "img", "image", "link", "meta", "base", "script", "iframe", "frame", "frameset", "object", "embed", "applet",
+    "source", "video", "audio", "input", "form", "svg",
+];
+/// Attributs retires de toutes les balises : adresses de ressources.
+const DROP_ATTRS: &[&str] = &["src", "srcset", "background", "poster", "lowsrc", "dynsrc", "data", "codebase", "action"];
+
+/// Style sans chargement possible : ni `url(`, ni `@import`, ni echappement
+/// (`\`, `&#...;`) qui pourrait les cacher.
+fn safe_css(css: &str) -> bool {
+    let c = css.to_ascii_lowercase();
+    // `@import` et pas `import` : `!important` est partout dans les newsletters
+    !(c.contains("url") || c.contains("@import") || c.contains("expression") || c.contains('\\') || c.contains('&') || c.contains('<'))
+}
+
+/// Echappe une valeur d'attribut pour la remettre entre guillemets.
+fn attr_value(v: &str) -> String {
+    v.replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// HTML d'un message pour le `Text` en RichText de MailPage : Qt y charge
+/// les images (`<img>`, `background`, `url(...)`, `@import`, `<link>`),
+/// y compris distantes (pixels espions, adresse IP) et `file://serveur/...`
+/// (connexion SMB, empreinte NTLM). Chaque balise est relue puis reecrite
+/// sous une forme simple (nom, attributs entre guillemets), sans ce qui
+/// charge une ressource ; commentaires, `<!...>` et `<?...>` disparaissent.
+/// Un `<` qui n'ouvre pas une balise devient `&lt;`.
+pub fn safe_html(html: &str) -> String {
+    let b = html.as_bytes();
+    let low = html.to_ascii_lowercase();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+    let mut text = 0;
+    while i < n {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        out.push_str(&html[text..i]);
+        // commentaire, <!DOCTYPE>, <![CDATA[, <?xml : retires
+        if low[i..].starts_with("<!--") {
+            i = low[i + 4..].find("-->").map_or(n, |k| i + 4 + k + 3);
+            text = i;
+            continue;
+        }
+        if matches!(b.get(i + 1), Some(b'!' | b'?')) {
+            i = low[i..].find('>').map_or(n, |k| i + k + 1);
+            text = i;
+            continue;
+        }
+        let mut j = i + 1;
+        let closing = b.get(j) == Some(&b'/');
+        if closing {
+            j += 1;
+        }
+        let ns = j;
+        while j < n && b[j].is_ascii_alphanumeric() {
+            j += 1;
+        }
+        if j == ns {
+            // pas une balise : texte
+            out.push_str("&lt;");
+            i += 1;
+            text = i;
+            continue;
+        }
+        let name = low[ns..j].to_string();
+        // attributs jusqu'au `>`
+        let mut attrs: Vec<(String, Option<String>)> = Vec::new();
+        loop {
+            while j < n && (b[j].is_ascii_whitespace() || b[j] == b'/') {
+                j += 1;
+            }
+            if j >= n || b[j] == b'>' {
+                break;
+            }
+            let start = j;
+            while j < n && !b[j].is_ascii_whitespace() && !matches!(b[j], b'=' | b'>' | b'/') {
+                j += 1;
+            }
+            if j == start {
+                // `=` sans nom
+                j += 1;
+                continue;
+            }
+            let an = low[start..j].to_string();
+            let mut k = j;
+            while k < n && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let mut val = None;
+            if k < n && b[k] == b'=' {
+                k += 1;
+                while k < n && b[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < n && (b[k] == b'"' || b[k] == b'\'') {
+                    let q = b[k];
+                    let vs = k + 1;
+                    let ve = b[vs..].iter().position(|&c| c == q).map_or(n, |p| vs + p);
+                    val = Some(html[vs..ve].to_string());
+                    k = (ve + 1).min(n);
+                } else {
+                    let vs = k;
+                    while k < n && !b[k].is_ascii_whitespace() && b[k] != b'>' {
+                        k += 1;
+                    }
+                    val = Some(html[vs..k].to_string());
+                }
+                j = k;
+            }
+            attrs.push((an, val));
+        }
+        i = (j + 1).min(n);
+        text = i;
+        // contenu brut de <script> et <style>
+        if !closing && (name == "script" || name == "style") {
+            let end = low[i..].find(&format!("</{name}")).map_or(n, |k| i + k);
+            let body = &html[i..end];
+            i = low[end..].find('>').map_or(n, |k| end + k + 1);
+            text = i;
+            if name == "style" && safe_css(body) {
+                out.push_str("<style>");
+                out.push_str(body);
+                out.push_str("</style>");
+            }
+            continue;
+        }
+        if DROP_TAGS.contains(&name.as_str()) {
+            continue;
+        }
+        if closing {
+            out.push_str("</");
+            out.push_str(&name);
+            out.push('>');
+            continue;
+        }
+        out.push('<');
+        out.push_str(&name);
+        for (an, val) in attrs {
+            let valid = an.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b':');
+            if !valid || an.starts_with("on") || DROP_ATTRS.contains(&an.as_str()) {
+                continue;
+            }
+            // guillemets ecrits en entites (`font-family:&quot;Calibri&quot;`,
+            // courant) : decodes avant la verification, puis reecrits par
+            // attr_value ; tout autre `&` reste refuse par safe_css
+            let val = if an == "style" {
+                let v = val.map(|v| v.replace("&quot;", "\"").replace("&#34;", "\"").replace("&#39;", "'").replace("&apos;", "'"));
+                if !v.as_deref().is_some_and(safe_css) {
+                    continue;
+                }
+                v
+            } else {
+                val
+            };
+            out.push(' ');
+            out.push_str(&an);
+            if let Some(v) = val {
+                out.push_str("=\"");
+                out.push_str(&attr_value(&v));
+                out.push('"');
+            }
+        }
+        out.push('>');
+    }
+    out.push_str(&html[text.min(n)..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_html;
+
+    fn loads(h: &str) -> bool {
+        let l = h.to_ascii_lowercase();
+        ["<img", "src=", "background=", "url(", "import", "<link", "<meta", "<base"].iter().any(|p| l.contains(p))
+    }
+
+    #[test]
+    fn keeps_formatting() {
+        let h = safe_html("<p style=\"color:red\">Bonjour <b>toi</b> &amp; <a href=\"https://x.fr\">lien</a></p>");
+        assert_eq!(h, "<p style=\"color:red\">Bonjour <b>toi</b> &amp; <a href=\"https://x.fr\">lien</a></p>");
+        assert_eq!(safe_html("a < b et c > d"), "a &lt; b et c > d");
+        // `<` suivi d'une espace : du texte, jamais une balise
+        assert_eq!(safe_html("< img src=x>"), "&lt; img src=x>");
+        assert_eq!(safe_html("</ img src=x>"), "&lt;/ img src=x>");
+        assert_eq!(safe_html("<td width=10 nowrap>x</td>"), "<td width=\"10\" nowrap>x</td>");
+        assert_eq!(safe_html("<style>p{color:red}</style>a"), "<style>p{color:red}</style>a");
+        assert_eq!(safe_html("<p>é « ok »</p>"), "<p>é « ok »</p>");
+        // newsletters et mails generes
+        assert_eq!(safe_html("<p style=\"color:red !important\">a</p>"), "<p style=\"color:red !important\">a</p>");
+        assert_eq!(safe_html("<style>p{color:red!important}</style>"), "<style>p{color:red!important}</style>");
+        assert_eq!(
+            safe_html("<span style=\"font-family:&quot;Calibri&quot;,sans-serif\">a</span>"),
+            "<span style=\"font-family:&quot;Calibri&quot;,sans-serif\">a</span>"
+        );
+    }
+
+    #[test]
+    fn removes_loads() {
+        for h in [
+            "<img src=\"http://e.vil/p.png\">",
+            "<IMG SRC=http://e.vil/p.png>",
+            "<p><img\nsrc='file://e.vil/s/x.png'></p>",
+            "<table background=\"http://e.vil/b.png\"><tr><td BACKGROUND = x>a</td></tr></table>",
+            "<div style=\"background-image:url(http://e.vil/a)\">a</div>",
+            "<div style=\"background:u&#114;l(http://e.vil/a)\">a</div>",
+            "<div style='background:u\\72l(http://e.vil/a)'>a</div>",
+            "<style>@import 'http://e.vil/a.css'; p{color:red}</style>",
+            "<style>p{background:url(http://e.vil/a)}</style>",
+            "<link rel=stylesheet href=http://e.vil/a.css>",
+            "<a title=\"x>\" <img src=x>y</a>",
+            "<!-- <img src=x> --><img src=y>",
+            "<!DOCTYPE html><meta http-equiv=refresh content=\"0;url=http://e.vil\">",
+            "<script>new Image().src='http://e.vil'</script>",
+            "<p onclick=x>a</p>",
+            "<img src=x",
+            "<div style=\"a\" style=\"background:url(x)\">",
+            "<div style=\"background:&quot;u&#114;l(x)\">",
+            "<div style=\"background:u&quot;rl(x)\">",
+        ] {
+            let s = safe_html(h);
+            assert!(!loads(&s), "{h} -> {s}");
+        }
+    }
 }

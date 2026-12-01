@@ -52,6 +52,16 @@ pub fn parse_endpoint_info(info: &[u8]) -> Option<(Option<String>, u8, Vec<(u8, 
     Some((name, kind, tlv))
 }
 
+/// Marque du Web (`Zone.Identifier`, zone Internet) : comme un fichier
+/// telecharge par le navigateur, SmartScreen previent avant de lancer un
+/// programme recu et Office ouvre les documents en Mode protege. Ignore sur
+/// un disque sans flux de donnees (FAT, exFAT).
+fn mark_of_the_web(path: &std::path::Path) {
+    let mut ads = path.as_os_str().to_owned();
+    ads.push(":Zone.Identifier");
+    let _ = std::fs::write(ads, "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
 pub fn handle(stream: TcpStream, q: Qs) {
     let (tx, rx) = mpsc::channel();
     let Ok(mut c) = Conn::new(stream, tx.clone(), rx) else { return };
@@ -236,6 +246,7 @@ fn run(c: &mut Conn, q: &Qs, id: &mut u64, tx: mpsc::Sender<conn::Ev>) -> Result
     for f in files.values_mut() {
         f.path = super::free_path(&dir, &f.name);
         f.file = Some(File::create(&f.path).map_err(|e| format!("Écriture impossible : {e}"))?);
+        mark_of_the_web(&f.path);
         paths.push((f.idx, f.path.to_string_lossy().to_string()));
     }
     q.update(id, |t| {
